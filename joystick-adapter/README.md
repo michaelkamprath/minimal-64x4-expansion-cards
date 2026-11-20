@@ -1,19 +1,46 @@
 # Atari 2600 Style Joystick Adapter for Minimal 64x4 Computer
 This project lets the [Minimal 64x4](https://github.com/slu4coder/Minimal-64x4-Home-Computer) read an Atari 2600 style joystick: four direction switches and one fire button on a DE-9 connector. It comes with joystick libraries for assembly and for [Extended Min](https://github.com/michaelkamprath/extended-min), and with joystick versions of Alien Invaders and Blocks.
 
-**Status:** a prototype on a solderless breadboard, built behind the [breadboard adapter](../expansion-backplane/hardware/breadboard-connector/). There is no PCB yet. The schematic passes KiCad's electrical rules check and the assembly sources compile, but nothing here has run on hardware so far.
+**Status:** there are two versions of the hardware, and neither has run yet. The [breadboard prototype](#breadboard-prototype) is built behind the [breadboard adapter](../expansion-backplane/hardware/breadboard-connector/). The [expansion card](#expansion-card) is a PCB design that has not been fabricated. Both schematics pass KiCad's electrical rules check, the card's layout passes the design rules check, and the assembly sources compile.
 
 ## Hardware Design
-The adapter is one chip, a 74HC245 used as a bus buffer, and five pull-up resistors. The KiCad project is in [`hardware/breadboard`](./hardware/breadboard/); it has a schematic only.
+Both versions read the joystick the same way and look the same to software.
 
 * Each joystick switch connects its DE-9 pin to ground when closed. A 10 kΩ pull-up holds the line high while the switch is open.
-* The five switch lines go to A0..A4 of the 74HC245. A5..A7 are tied to ground. The direction pin (pin 1) is tied to +5 V, so data only ever flows from the A side to the B side, which is wired to the data bus.
+* The five switch lines go to A0..A4 of an octal buffer whose B side is wired to the data bus. A5..A7 are tied to ground. The direction pin (pin 1) is tied to +5 V, so data only ever flows from the joystick to the bus.
+* The buffer drives the bus only during a CPU read of the adapter's address. The card answers one address; the prototype answers the breadboard adapter's whole 16-byte window. There is no register for the CPU to write.
+
+### Expansion card
+The KiCad project is in [`hardware/joystick-adapter`](./hardware/joystick-adapter/), with a [parts list](./hardware/joystick-adapter/joystick-adapter-bom.csv) beside it. The card is the breadboard prototype and the part of the breadboard adapter it needs, on one board, with plain logic in place of the adapter's PLD.
+
+| Ref | Part | Job |
+|---|---|---|
+| U1 | 74HC688 | Page match: `~PAGE` is low while A15..A8 = `0xFE` |
+| U2 | 74HC688 | Low byte match: `~SEL` is low while A7..A0 equal SW1 and `~RO` is low (`~RO` drives the comparator's enable pin) |
+| U3 | 74AHCT245 | Joystick buffer |
+| U4 | 74AHCT02 | Gate A: `INH` = `~PAGE` low and `~SEL` low. Gate B inverts `INH` into U3's output enable. Two gates are spare |
+| SW1, RN1 | 8-position DIP switch, 8 × 10 kΩ | Low address byte A7..A0, ON = 1. Set it to `0x70` (A6, A5 and A4 on) for `0xFE70` |
+| RN2 | 5 × 10 kΩ | Joystick pull-ups |
+| J1 | DE-9, pins, right angle | Joystick, at the top edge, facing away from the backplane |
+
+* The card raises `INH` exactly while it drives the data bus, which keeps the Minimal's RAM off the bus for that read. The backplane combines the cards' `INH` outputs, so the card drives the line directly.
+* The two comparators work side by side and U4 combines them, so `INH` falls one gate delay after the address moves off the card's address. That release is what the next opcode fetch waits for.
+* `~RI`, CLK, `~RESET` and USER are not connected.
+* U4 has to be a fast part (74AHCT02 or 74ACT02). A 74AHCT541 in U3's place could take `~PAGE` and `~SEL` on its two enable pins and save a gate delay, but the card is laid out for the 74AHCT245.
+
+**Timing.** On a CPU read, data has to be on the bus about 115 ns after the clock edge (see the [breadboard adapter's timing notes](../expansion-backplane/hardware/breadboard-connector/README.md)). `~RO` settles at about 50 ns and is the later of the two inputs. From there the path is U2's enable to output, two gates of U4, and U3's output enable. With datasheet figures quoted from memory, that puts data on the bus at roughly 77 ns typically, 105 ns at the 25 °C maximums and 113 ns at the maximums over temperature. The typical margin is wide and the stacked worst case is thin, so check the figures against the datasheets of the parts you fit.
+
+**Board.** Two layers, 84 × 68.4 mm including the connector tab, with the same tab and backplane connector position as the breadboard adapter's Board A and the body centred over the tab. Traces use 45° corners throughout. Five signals change layer once through a via; ground is a pour on both layers with stitching vias. The DE-9 overhangs the top edge. Its footprint is a KiCad library footprint with no part chosen yet, so match the connector to it, or the footprint to the connector, before ordering.
+
+### Breadboard prototype
+The prototype is one chip, a 74HC245, and five pull-up resistors. The KiCad project is in [`hardware/breadboard`](./hardware/breadboard/); it has a schematic only.
+
 * The 74HC245's output enable (pin 19) is wired to the breadboard adapter's `~RO`, so it drives the cable's data lines during every CPU read. Board A passes them on to the CPU only for a CPU read inside its 16-byte window. Outside the window Board A's own transceiver is switched off, so the 74HC245 fights nothing there. On a CPU write `~RO` is high and the 74HC245 is off, which matters inside the window, where Board A drives the cable toward the breadboard. No other logic is needed.
 * `INH_REQ` is tied to +5 V. Board A of the breadboard adapter raises `INH` only during a CPU read inside its window, whatever `INH_REQ` does at other times, so a prototype that answers every address in the window can ask permanently.
-* `~MATCH`, A0..A3, `~RI`, CLK, `~RESET` and USER are not used. There is no register for the CPU to write.
+* `~MATCH`, A0..A3, `~RI`, CLK, `~RESET` and USER are not used.
 
 ### Register
-With SW1 on Board A set to `7` (A7 off, A6 on, A5 on, A4 on), the adapter answers a CPU read of any address in `0xFE70`..`0xFE7F` with the same value. The software uses `0xFE70`.
+The software reads the joystick at `0xFE70`. On the card, set SW1 to `0x70`; the card then answers a CPU read of `0xFE70` only. For the prototype, set SW1 on Board A to `7` (A7 off, A6 on, A5 on, A4 on); it answers any address in `0xFE70`..`0xFE7F` with the same value.
 
 | Bit | Switch | DE-9 pin |
 |---|---|---|
@@ -26,7 +53,7 @@ With SW1 on Board A set to `7` (A7 off, A6 on, A5 on, A4 on), the adapter answer
 
 A bit reads **0 while its switch is closed** and 1 while it is open. With no joystick plugged in the register reads `0x1F`. DE-9 pin 8 is ground. Pin 7 (+5 V) and the paddle pins 5 and 9 are not connected.
 
-A CPU write to the window lands in the Minimal's RAM under it, as with the other cards. The libraries use that to detect the adapter: they write `0xFF` to `0xFE70` and read it back. The adapter answers with bits 5..7 at 0; without it the RAM answers `0xFF`.
+A CPU write to the adapter's address lands in the Minimal's RAM under it, as with the other cards. The libraries use that to detect the adapter: they write `0xFF` to `0xFE70` and read it back. The adapter answers with bits 5..7 at 0; without it the RAM answers `0xFF`.
 
 `0xFE70` was chosen so the address differs from the other cards' addresses (`0xFEC0` speech, `0xFED0` multiplier, `0xFE28` timer) in at least two of the decoded bits A7..A3.
 
