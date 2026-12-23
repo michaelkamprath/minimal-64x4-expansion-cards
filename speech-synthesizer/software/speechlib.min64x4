@@ -97,7 +97,7 @@ speak_synchronous:
 
 
 ; is_talking
-;   indicates whether the spechlib is managing talking right now.
+;   indicates whether the speechlib is managing talking right now.
 ;
 ;   Arguments:
 ;       None
