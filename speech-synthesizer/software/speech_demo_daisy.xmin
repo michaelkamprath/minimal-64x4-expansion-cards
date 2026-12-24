@@ -197,5 +197,5 @@ spInit()
 call sysClear
 char demoY @ kYPosAddr = 2
 print("Daisy, Daisy, Give me your answer, do!\n")
-spSync(daisyData)
+spStartSync(daisyData)
 call sysPrompt
