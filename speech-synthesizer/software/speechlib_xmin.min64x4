@@ -1,0 +1,364 @@
+; SpeechLib for Extended Min, in Minimal 64x4 assembly
+;
+; Builds speechlib.xmin, the Extended Min library for the TMS5220 speech synthesizer
+; card, with its time-critical handlers in machine code:
+;
+;   bespokeasm compile -c slu4-minimal-64x4.yaml -n -p -t xmin \
+;       --pretty-print-output speechlib.xmin speechlib_xmin.min64x4
+;
+; The generated file has the same public interface as the interpreted library: the k*
+; constants, the spBufCur and spBufEnd variables, and the sp* functions. Scripts keep
+; loading it the same way. The sp* functions are thin xmin wrappers (the #verbatim
+; blocks below) that pass arguments through a parameter block and call the routines.
+;
+; The routines are the hardware-tested ones from speechlib.min64x4, with these changes:
+;   - Extended Min owns the zero page, so the buffer pointers live in the parameter
+;     block, and zero-page instructions become their absolute-address forms
+;     (miv -> miw, ciz -> cib, czz -> cbb, ldt -> ldr, inv -> inw).
+;   - The entry points use long branches, since they start mid-page.
+;   - Everything loads into the high user area (XMIN_USER_CODE_HI, 0xED80..0xEFFF),
+;     leaving 0x0100..0x0FFF to the script's own asm blocks.
+;
+; Requires BespokeASM 0.9.0 or later (annotations, #verbatim, continued #annotate lines).
+;
+#require __LANGUAGE_NAME__ == slu4-min64x4-asm
+#require __LANGUAGE_VERSION__ >= 1.1.0
+; #require __BESPOKEASM_VERSION__ >= 0.9.0
+#if __OUTPUT_FORMAT__ != xmin
+#if __OUTPUT_FORMAT__ != xmin_listing
+#error "This file must be compiled with either the 'xmin' or 'xmin_listing' listing format"
+#endif
+#endif
+
+
+; ---- the top of speechlib.xmin -----------------------------------------------------------
+; Written right after the generated-by line, before the declarations.
+
+#verbatim xmin header
+# SpeechLib for Extended Min
+#
+# Import this file from the caller's top-level source.
+#
+# The library for the TMS5220 speech synthesizer board. Its time-critical routines
+# are machine code, loaded by the asm block at the end of this file. The sp*
+# functions pass their arguments through a parameter block and call them. Pass a
+# char buffer of LPC speech data to spSync, spStart or spStartIdle.
+#
+# Extended Min can be found at:
+#     https://github.com/michaelkamprath/extended-min
+#
+# This file is generated from speechlib_xmin.min64x4 by BespokeASM. Edit that file,
+# not this one.
+#
+# Functions with the prefix "prv" are intended to be private to this library.
+#endverbatim
+
+; ---- TMS5220 board registers and values ------------------------------------------------
+
+#annotate xmin kind=addr name=kSpCmdReg
+SPEECH_COMMAND_REG     = $FEC0
+#annotate xmin kind=addr name=kSpStatReg
+SPEECH_STATUS_REG      = $FEC1
+#annotate xmin kind=addr name=kSpBdReg
+SPEECH_BOARD_STATE_REG = $FEC2
+#annotate xmin kind=addr name=kSpRstReg gap
+SPEECH_RESET_WS_REG    = $FEC3
+
+#annotate xmin kind=const type=char name=kCmdSpeak
+SPEECH_CMD_SPEAK_EXTERNAL   = b01100000
+#annotate xmin kind=const type=char name=kCmdReset gap
+SPEECH_CMD_RESET            = b11110000
+
+#annotate xmin kind=const type=char name=kBdBusy
+BOARD_STATE_BUSY            = b00000001       ; bit 0
+#annotate xmin kind=const type=char name=kBdIntr
+BOARD_STATE_INTERUPT        = b00000010       ; bit 1
+#annotate xmin kind=const type=char name=kBdReady gap
+BOARD_STATE_READY           = b00000100       ; bit 2
+
+#annotate xmin kind=const type=char name=kStatTalk
+SPEECH_STATUS_TALK          = b10000000
+#annotate xmin kind=const type=char name=kStatBufLow
+SPEECH_STATUS_BUFFER_LOW    = b01000000
+#annotate xmin kind=const type=char name=kStatBufEmp gap
+SPEECH_STATUS_BUFFER_EMPTY  = b00100000
+
+.memzone XMIN_USER_CODE_HI
+
+; ---- parameter block ---------------------------------------------------------------------
+; Shared with the xmin wrappers. A zero spBufCur means no speech is in progress.
+
+#annotate xmin kind=var type=int name=spBufCur gap description= \
+    "Next byte of the buffer being spoken, or 0 when idle."
+speech_buffer_cur_ptr:  .2byte 0
+#annotate xmin kind=var type=int name=spBufEnd gap description="End of the buffer being spoken."
+speech_buffer_end_ptr:  .2byte 0
+#annotate xmin kind=var type=int name=prvBeg gap description="Private: start of the buffer to speak."
+speech_arg_begin:       .2byte 0
+#annotate xmin kind=var type=int name=prvEnd gap description="Private: end of the buffer to speak."
+speech_arg_end:         .2byte 0
+#annotate xmin kind=var type=char name=prvArg gap description="Private: the byte prvSendByte sends."
+speech_arg_byte:        .byte 0
+#annotate xmin kind=var type=char name=prvSpStatus gap description="Private: the status prvGetStatus read."
+speech_status:          .byte 0
+
+; ---- entry points called from xmin -------------------------------------------------------
+
+; speech_init
+;   Runs the TMS5220 init sequence (P7 of the TMS5220 data sheet), then reads the status
+;   once, as the interpreted library did.
+#annotate xmin kind=addr name=prvInitSpeech gap description="Private Function: resets the TMS5220."
+speech_init:
+    ; initialize buffer pointers
+    miw 0,speech_buffer_cur_ptr
+    miw 0,speech_buffer_end_ptr
+    ; First, send 9 bytes of all ones
+    mib 9,.counter
+    phsi $ff
+.loop:
+    jps _speech_send_cmd
+    jps _wait_on_speech_board_busy
+    nop nop nop nop nop nop
+    deb .counter bne .loop              ; decrement counter and loop if zero not set
+    pls
+    ; now send reset command
+    phsi SPEECH_CMD_RESET
+    jps _speech_send_cmd
+    pls
+    ; now wait ~300 µs
+    phsi $20 jps _delay pls
+    jps speech_get_status
+    rts
+.counter:   .byte 0
+
+; speech_send
+;   Sends prvArg to the TMS5220, then waits ~12 µs for it to catch up.
+#annotate xmin kind=addr name=prvSendCmd gap description="Private Function: sends prvArg speech command to the TMS5220."
+speech_send_command:
+    ldb speech_arg_byte phs
+    jps _speech_send_cmd
+    pls
+    phsi $02 jps _delay pls
+    rts
+
+; speak_synchronous
+;   Speaks the buffer prvBeg..prvEnd and returns when it is done.
+#annotate xmin kind=addr name=prvSpeakSync gap description="Private Function: speaks prvBeg..prvEnd, returning when done."
+speak_synchronous:
+    jps speech_start
+.buffer_loop:
+    ; send 8 bytes until buffer done
+    cib 0,speech_buffer_cur_ptr+0 bne .update_buffer
+    cib 0,speech_buffer_cur_ptr+1 bne .update_buffer
+    rts
+.update_buffer:
+    jps speech_update_buffer
+    jpa .buffer_loop
+
+; speech_start
+;   Starts speaking the buffer prvBeg..prvEnd: fills the TMS5220 FIFO with 16 bytes, then
+;   returns. The caller calls speech_update_buffer every 5-10 ms to keep the FIFO fed. If
+;   speech is in progress, waits for it to finish first.
+#annotate xmin kind=addr name=prvSpeakAsync gap description= \
+    "Private Function: starts speaking prvBeg..prvEnd,\n" \
+    "waiting for speech in progress to finish."
+speech_start:
+    ; first check if there is already something talking
+    cib 0,speech_buffer_cur_ptr+0 bne .wait_for_talking
+    cib 0,speech_buffer_cur_ptr+1 bne .wait_for_talking
+    jpa _setup_talking
+.wait_for_talking:
+    jps speech_get_status
+    ani SPEECH_STATUS_TALK cpi 0 bne .wait_for_talking
+_setup_talking:
+    ; copy the buffer pointers
+    mbb speech_arg_begin+0,speech_buffer_cur_ptr+0
+    mbb speech_arg_begin+1,speech_buffer_cur_ptr+1
+    mbb speech_arg_end+0,speech_buffer_end_ptr+0
+    mbb speech_arg_end+1,speech_buffer_end_ptr+1
+    ; send speak external command
+    phsi SPEECH_CMD_SPEAK_EXTERNAL
+    jps _speech_send_cmd
+    ; now wait ~42 µs
+    phsi 5 jps _delay pls
+    pls
+    ; send 16 bytes
+    jps _send_8_bytes
+    jps _send_8_bytes
+    rts
+
+; speech_update_buffer
+;   Checks on the speech in progress and sends the TMS5220 more data when its FIFO is low.
+#annotate xmin kind=addr name=prvUpdateBuf gap description="Private Function: feeds the TMS5220 FIFO when it is low."
+speech_update_buffer:
+    ; first, check to see if we have a in-progress buffer, signified by a non-zero pointer
+    cib 0,speech_buffer_cur_ptr+0 bne .check_interupt
+    cib 0,speech_buffer_cur_ptr+1 bne .check_interupt
+    rts
+.check_interupt:
+    ; if interupt is not set (active low), then there is nothing to do
+    ldb SPEECH_BOARD_STATE_REG
+    ani BOARD_STATE_INTERUPT cpi BOARD_STATE_INTERUPT beq .done
+    ; check to see if talking stopped, then whether the TMS5220 FIFO buffer is low
+    jps speech_get_status phs
+    ani SPEECH_STATUS_TALK cpi 0 beq .talking_stopped
+    pls
+    ani SPEECH_STATUS_BUFFER_LOW
+    cpi SPEECH_STATUS_BUFFER_LOW bne .done
+    ; OK, we need to send 8 more bytes
+    jps _send_8_bytes
+    rts
+.talking_stopped:
+    pls                     ; pull the talking status that was pushed on stack
+    ; buffer is done. set pointers to null
+    miw 0,speech_buffer_cur_ptr
+    miw 0,speech_buffer_end_ptr
+.done:
+    rts
+
+; speech_get_status
+;   Reads the TMS5220C status byte into A and prvSpStatus.
+#annotate xmin kind=addr name=prvGetStatus gap description="Private Function: reads the TMS5220 status into prvSpStatus."
+speech_get_status:
+    ; wait until board is not busy
+    jps _wait_on_speech_board_busy
+    ; write a byte to the status register initiate a fetch
+    mib 1,SPEECH_STATUS_REG
+    ; now wait until TMS5220 is not busy
+    jps _wait_on_speech_board_busy
+    ; need to wait at least 12uS before doing anything else
+    phsi $04 jps _delay pls     ; 364 clock cycles --> 45.5 uS
+    ; and fetch the status
+    ldb SPEECH_STATUS_REG
+    stb speech_status
+    rts
+
+; ---- internal routines -------------------------------------------------------------------
+; The hot loops use fast branches, so they start on a page of their own.
+; .align
+
+; _send_8_bytes
+;   Sends the next 8 bytes in the speech buffer. If less than 8 bytes left, sends just that.
+_send_8_bytes:
+    mib 8,.counter
+.send_loop:
+    ; ensure buffer is not done
+    cbb speech_buffer_cur_ptr+1,speech_buffer_end_ptr+1
+    fne .wait
+    cbb speech_buffer_cur_ptr+0,speech_buffer_end_ptr+0
+    fne .wait
+    fpa .done
+    ; wait for board to not be busy, then wait 10 µs
+.wait:
+    jps _wait_on_speech_board_busy
+    ; send current byte
+    ldr speech_buffer_cur_ptr
+    stb SPEECH_COMMAND_REG              ; send the byte
+    ; wait for the TMS5220 to catch up = t_wait = ~12us
+    phsi $02 jps _delay pls
+    ; adjust current ptr and counter
+    inw speech_buffer_cur_ptr           ; increment buffer pointer
+    deb .counter fne .send_loop
+.done:
+    ; delay some before the next interaction
+    phsi $10 jps _delay pls             ; 1408 clock cycle delay
+    rts
+.counter:   .byte 0
+
+; _delay
+;   Total delay is 16 + COUNT*87 clock cycles, not including JPS.
+;   For a delay of X s at 8 MHz, COUNT = (X * 8000000 - 16) / 87.
+;
+;   Arguments
+;       sp+3 : delay count (1 byte)
+_delay:
+    lds 3                   ; 6 clock cycles
+.wait:
+    nop nop nop nop nop     ; 5x 16 clock cycles per count
+    dec                     ; 3 clock cycles per count
+    bne .wait               ; 4 clock cycles per count
+    rts                     ; 10 clock cycles
+
+; _wait_on_speech_board_busy
+;   Returns when the speech board is not busy.
+_wait_on_speech_board_busy:
+    ldb SPEECH_BOARD_STATE_REG              ; get board state
+    ani BOARD_STATE_BUSY                    ; get the busy bit
+    cpi 0 fne _wait_on_speech_board_busy    ; wait until busy bit is off
+    rts
+
+; _speech_send_cmd
+;   Sends a single byte command to the TMS5220 after waiting for it to become not busy.
+;
+;   Arguments
+;       sp+3 : the byte to send to the TMS5220
+_speech_send_cmd:
+    jps _wait_on_speech_board_busy
+    lds 3
+    stb SPEECH_COMMAND_REG              ; send value to command register
+    rts
+
+; ---- the xmin interface ------------------------------------------------------------------
+; These functions are copied into speechlib.xmin between the declarations and the asm
+; block. They keep the interpreted library's public interface. Functions with the prefix
+; "prv" are private.
+
+#verbatim xmin
+
+# Prepares the TMS5220 for speech
+def spInit():
+  call prvInitSpeech
+
+# return the status byte of the speech synthesizer card
+def spGetStat():
+  call prvGetStatus
+  return prvSpStatus
+
+# Send a command to the speech synthesizer.
+# Use only if you know what you are doing.
+def spSendCmd(char cmd):
+  prvArg = cmd
+  call prvSendCmd
+
+
+# Uses Speak External command to synchonously speak data in passed buffer
+# after the current speaking is done
+def spStartSync(char &buffer):
+  int syncStart = &buffer
+  prvBeg = syncStart
+  prvEnd = syncStart + len(buffer)
+  call prvSpeakSync
+
+
+# Indicates whether the speechlib is managing talking right now.
+def spIsTalking():
+  if spBufCur != 0:
+    return 1
+  return 0
+
+
+# Starts the asynchronous speaking process on the TMS5220 with the passed buffer.
+def spStart(char &buffer):
+  int bufStart = &buffer
+  prvBeg = bufStart
+  prvEnd = bufStart + len(buffer)
+  call prvSpeakAsync
+
+
+# Starts the asynchronous speaking process on the TMS5220 with the passed buffer
+# if no speech is curently happening.
+def spStartIfIdle(char &buffer):
+  if spIsTalking() == 1:
+    return
+
+  int idleStart = &buffer
+  prvBeg = idleStart
+  prvEnd = idleStart + len(buffer)
+  call prvSpeakAsync
+
+# Checks to see if there is an ongoing speech operation and send the TMS5220 more data if
+# it is ready to receive it.
+def spUpdateBuf():
+  call prvUpdateBuf
+  return 0
+#endverbatim

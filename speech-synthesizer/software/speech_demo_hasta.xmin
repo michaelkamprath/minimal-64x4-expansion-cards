@@ -83,5 +83,5 @@ spInit()
 call sysClear
 char demoY @ kYPosAddr = 2
 print("Hasta la vista!\n")
-spSync(speechData)
+spStartSync(speechData)
 call sysPrompt

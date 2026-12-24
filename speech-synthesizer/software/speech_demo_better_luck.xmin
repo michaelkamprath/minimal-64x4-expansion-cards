@@ -46,5 +46,5 @@ spInit()
 call sysClear
 char demoY @ kYPosAddr = 2
 print("Better luck next time!\n")
-spSync(luckData)
+spStartSync(luckData)
 call sysPrompt

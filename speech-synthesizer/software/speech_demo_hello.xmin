@@ -37,5 +37,5 @@ spInit()
 call sysClear
 char demoY @ kYPosAddr = 2
 print("Hello World!\n")
-spSync(helloData)
+spStartSync(helloData)
 call sysPrompt
