@@ -1,0 +1,13 @@
+Reference,Qty,Value,Description,Manufacturer,Manufacturer Part Number,Mouser Part Number,Mouser Number Confirmed,Notes
+"U1, U2",2,74HC688,"8-bit identity comparator, DIP-20",Texas Instruments,CD74HC688E,595-CD74HC688E,yes,
+U3,1,74AHCT245,"Octal bus transceiver, DIP-20",Texas Instruments,SN74AHCT245N,595-SN74AHCT245N,yes,
+U4,1,74AHCT02,"Quad 2-input NOR gate, DIP-14",Texas Instruments,SN74AHCT02N,,no,Use an AHCT or ACT part; a 74HC02 is too slow here
+"(sockets for U1, U2, U3)",3,DIP-20,"IC socket, DIP-20, 0.3 inch",Amphenol,DILB20P-223TLF,,no,
+(socket for U4),1,DIP-14,"IC socket, DIP-14, 0.3 inch",Amphenol,DILB14P-223TLF,,no,
+RN1,1,10k,"8 x 10 kohm bussed resistor network, SIP-9",Bourns,4609X-101-103LF,,no,Common on pin 1
+RN2,1,10k,"5 x 10 kohm bussed resistor network, SIP-6",Bourns,4606X-101-103LF,,no,Common on pin 1
+"C1, C2, C3, C4",4,100nF,"Ceramic capacitor, 100 nF, X7R, radial, 2.5 mm lead spacing",Vishay,K104K15X7RF5TL2,,no,
+C5,1,10uF,"Electrolytic capacitor, 10 uF, 50 V, 5 mm diameter, 2 mm lead spacing",Nichicon,UVR1H100MDD,,no,
+SW1,1,A7..A0,"DIP switch, 8 position, SPST, raised slide, 0.3 inch",,,,no,"No part chosen. The 8-position member of the family used on the breadboard adapter (TE 1825057 series or CTS 206-8) should fit; check its drawing against the footprint"
+CN1,1,,"Pin header, 2 x 16, right angle, 2.54 mm",Wurth Elektronik,61303221021,,no,Or the header used on the other expansion cards; verify 2 x 16 right angle
+J1,1,JOYSTICK,"D-sub connector, 9 position, pins (male), right angle, through hole, with board locks or mounting holes",,,,no,"No part chosen. The footprint is KiCad's DSUB-9_Pins_Horizontal_P2.77x2.84mm_EdgePinOffset7.70mm_Housed_MountingHolesOffset9.12mm: rear pin row 7.70 mm from the board edge, mounting holes 25 mm apart and 9.12 mm from the edge. Check the part's drawing against that before ordering the board, or change the footprint to suit the part"
